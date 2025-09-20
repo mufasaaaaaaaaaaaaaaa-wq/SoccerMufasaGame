@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>⚽ 3D Soccer with AI Teams</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b132b}
+  canvas{display:block}
+  #hud{
+    position:fixed; left:10px; top:10px; z-index:5; display:flex; gap:10px; flex-wrap:wrap;
+    font:700 16px/1 system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; color:#fff;
+  }
+  .tag{background:rgba(0,0,0,.35); padding:8px 12px; border-radius:12px}
+  #centerMsg{
+    position:fixed; inset:0; display:flex; align-items:center; justify-content:center; z-index:6;
+    font:900 42px/1.1 system-ui; color:#fff; text-shadow:0 6px 20px rgba(0,0,0,.6);
+    pointer-events:none;
+  }
+  #help{
+    position:fixed; right:10px; top:10px; z-index:5; color:#fff; opacity:.9;
+    background:rgba(0,0,0,.35); padding:8px 12px; border-radius:12px; font:600 14px system-ui;
+  }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="tag" id="score">BLUE 0 — 0 RED</div>
+  <div class="tag" id="timer">03:00</div>
+  <div class="tag" id="hint">Tab: Switch • E: Pass • Space: Shoot • Shift: Sprint</div>
+</div>
+<div id="help">WASD/Arrows move selected player</div>
+<div id="centerMsg"></div>
+
+<script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+<script>
+/* =================== BASIC THREE SETUP =================== */
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1e2f50);
+scene.fog = new THREE.Fog(0x1e2f50, 60, 220);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.1, 1000);
+camera.position.set(0,18,26);
+camera.lookAt(0,0,0);
+
+const hemi = new THREE.HemisphereLight(0xffffff, 0x446688, 0.9);
+const sun  = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.position.set(30,50,20);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048,2048);
+sun.shadow.camera.left=-60; sun.shadow.camera.right=60;
+sun.shadow.camera.top=60; sun.shadow.camera.bottom=-60;
+scene.add(hemi, sun);
+
+window.addEventListener('resize', ()=>{
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+});
+
+/* =================== PITCH / LINES / GOALS =================== */
+// Dimensions (approx): 100 x 60 (meters, scaled)
+const FIELD_W = 90, FIELD_H = 56; // play area (x across, z depth)
+const PITCH_Y = 0;
+
+const grass = new THREE.Mesh(
+  new THREE.PlaneGeometry(FIELD_W+10, FIELD_H+10),
+  new THREE.MeshPhongMaterial({color:0x1ea64a})
+);
+grass.rotation.x = -Math.PI/2;
+grass.position.y = PITCH_Y - 0.02;
+grass.receiveShadow = true;
+scene.add(grass);
+
+// Field (lighter)
+const field = new THREE.Mesh(
+  new THREE.PlaneGeometry(FIELD_W, FIELD_H),
+  new THREE.MeshPhongMaterial({color:0x2ecc71})
+);
+field.rotation.x = -Math.PI/2;
+field.receiveShadow = true;
+scene.add(field);
+
+// Lines via thin boxes
+function line(x, z, w, h){
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(w, 0.02, h),
+    new THREE.MeshBasicMaterial({color:0xffffff})
+  );
+  m.position.set(x, PITCH_Y, z);
+  scene.add(m); return m;
+}
+line(0, 0, FIELD_W, 0.3);       // halfway
+line(0, -FIELD_H/2, FIELD_W, 0.3); // goal line near Red goal
+line(0,  FIELD_H/2, FIELD_W, 0.3); // goal line near Blue goal
+line(-FIELD_W/2, 0, 0.3, FIELD_H); // left
+line( FIELD_W/2, 0, 0.3, FIELD_H); // right
+
+// Center circle
+const circle = new THREE.Mesh(
+  new THREE.RingGeometry(9, 9.6, 48),
+  new THREE.MeshBasicMaterial({color:0xffffff, side:THREE.DoubleSide})
+);
+circle.rotation.x = -Math.PI/2;
+scene.add(circle);
+
+// Goals (simple posts & crossbar)
+function makeGoal(zSign){ // zSign = -1 (red goal at top), +1 (blue goal at bottom)
+  const group = new THREE.Group();
+  const postMat = new THREE.MeshPhongMaterial({color:0xffffff});
+  const postL = new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.3,3,12), postMat);
+  const postR = postL.clone();
+  const bar   = new THREE.Mesh(new THREE.BoxGeometry(7.3,0.3,0.3), postMat);
+  postL.position.set(-3.5,1.5,zSign*(FIELD_H/2));
+  postR.position.set( 3.5,1.5,zSign*(FIELD_H/2));
+  bar.position.set(0,3,zSign*(FIELD_H/2));
+  [postL, postR, bar].forEach(p=>{ p.castShadow=true; scene.add(p); group.add(p); });
+  return group;
+}
+const goalTop = makeGoal(-1);   // Red defends top goal (z = -FIELD_H/2)
+const goalBot = makeGoal( 1);   // Blue defends bottom goal (z =  FIELD_H/2)
+
+/* =================== BALL =================== */
+const ball = new THREE.Mesh(
+  new THREE.SphereGeometry(0.5, 24, 16),
+  new THREE.MeshPhongMaterial({color:0xffffff})
+);
+ball.castShadow = true; ball.receiveShadow = true;
+scene.add(ball);
+let ballVel = new THREE.Vector3(0,0,0);
+
+/* =================== PLAYERS =================== */
+function makePlayer(colorMain, colorAlt){
+  const g = new THREE.Group();
+  // body (capsule-ish)
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.6, 1.4, 6, 12),
+    new THREE.MeshPhongMaterial({color:colorMain}));
+  body.castShadow = true; body.receiveShadow = true;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.45,16,12),
+    new THREE.MeshPhongMaterial({color:0xffe0bd}));
+  head.position.y = 1.35;
+  const badge = new THREE.Mesh(new THREE.BoxGeometry(0.4,0.4,0.05),
+    new THREE.MeshPhongMaterial({color:colorAlt}));
+  badge.position.set(0,0.3,0.63);
+  g.add(body, head, badge);
+  g.userData = {
+    vel: new THREE.Vector3(), // planar velocity
+    role: 'mid', // 'gk','def','mid','fwd'
+    team: null,   // set after creation
+    ai: { state:'idle', target:new THREE.Vector3(), cooldown:0 }
+  };
+  scene.add(g);
+  return g;
+}
+
+const TEAM_SIZE = 5; // GK + 4 outfield
+const blue = [], red = [];
+const BLUE_COLOR = 0x1e90ff, BLUE_ACCENT = 0xffffff;
+const RED_COLOR  = 0xf94144, RED_ACCENT  = 0xffffff;
+
+// Formation spots (relative z for blue attacking upward (-z))
+const form = {
+  blue: [
+    {x:0,   z: FIELD_H/2 - 5, role:'gk'},
+    {x:-18, z: FIELD_H/2 - 18, role:'def'},
+    {x: 18, z: FIELD_H/2 - 18, role:'def'},
+    {x:-8,  z: FIELD_H/2 - 34, role:'fwd'},
+    {x: 8,  z: FIELD_H/2 - 34, role:'fwd'},
+  ],
+  red: [
+    {x:0,   z: -FIELD_H/2 + 5, role:'gk'},
+    {x:-18, z: -FIELD_H/2 + 18, role:'def'},
+    {x: 18, z: -FIELD_H/2 + 18, role:'def'},
+    {x:-8,  z: -FIELD_H/2 + 34, role:'fwd'},
+    {x: 8,  z: -FIELD_H/2 + 34, role:'fwd'},
+  ]
+};
+
+function createTeams(){
+  for(let i=0;i<TEAM_SIZE;i++){
+    const pB = makePlayer(BLUE_COLOR, BLUE_ACCENT);
+    pB.position.set(form.blue[i].x, 0, form.blue[i].z);
+    pB.userData.role = form.blue[i].role;
+    pB.userData.team = 'blue';
+    blue.push(pB);
+
+    const pR = makePlayer(RED_COLOR, RED_ACCENT);
+    pR.position.set(form.red[i].x, 0, form.red[i].z);
+    pR.userData.role = form.red[i].role;
+    pR.userData.team = 'red';
+    red.push(pR);
+  }
+}
+createTeams();
+
+/* =================== GAME STATE =================== */
+let controlled = 1; // index of controlled blue player (not GK initially)
+let keys = {left:false,right:false,up:false,down:false,shift:false};
+let scoreBlue = 0, scoreRed = 0;
+let matchTime = 180000; // 3 minutes ms
+let lastTime = performance.now();
+let inKickoff = true;
+let kickoffTeam = 'blue'; // alternates on goals
+
+const hudScore = document.getElementById('score');
+const hudTimer = document.getElementById('timer');
+const centerMsg = document.getElementById('centerMsg');
+
+function fmtTime(ms){
+  const s = Math.max(0, Math.floor(ms/1000));
+  const m = Math.floor(s/60); const r = s%60;
+  return `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`;
+}
+function updateHUD(){
+  hudScore.textContent = `BLUE ${scoreBlue} — ${scoreRed} RED`;
+  hudTimer.textContent = fmtTime(matchTime);
+}
+
+function showMsg(text, ms=1200){
+  centerMsg.textContent = text;
+  if(ms>0){
+    clearTimeout(showMsg._t);
+    showMsg._t = setTimeout(()=>{ centerMsg.textContent=''; }, ms);
+  }
+}
+
+/* =================== INPUT =================== */
+document.addEventListener('keydown', (e)=>{
+  if(e.code==='ArrowLeft'||e.code==='KeyA') keys.left=true;
+  if(e.code==='ArrowRight'||e.code==='KeyD') keys.right=true;
+  if(e.code==='ArrowUp'||e.code==='KeyW') keys.up=true;
+  if(e.code==='ArrowDown'||e.code==='KeyS') keys.down=true;
+  if(e.code==='ShiftLeft'||e.code==='ShiftRight') keys.shift=true;
+
+  if(e.code==='Tab'){ e.preventDefault(); selectNearestToBall(); }
+  if(e.code==='Space'){ tryShoot(); }
+  if(e.code==='KeyE'){ tryPass(); }
+});
+document.addEventListener('keyup', (e)=>{
+  if(e.code==='ArrowLeft'||e.code==='KeyA') keys.left=false;
+  if(e.code==='ArrowRight'||e.code==='KeyD') keys.right=false;
+  if(e.code==='ArrowUp'||e.code==='KeyW') keys.up=false;
+  if(e.code==='ArrowDown'||e.code==='KeyS') keys.down=false;
+  if(e.code==='ShiftLeft'||e.code==='ShiftRight') keys.shift=false;
+});
+
+/* =================== RESET / KICKOFF =================== */
+function placeFormation(){
+  for(let i=0;i<TEAM_SIZE;i++){
+    blue[i].position.set(form.blue[i].x, 0, form.blue[i].z);
+    blue[i].userData.vel.set(0,0,0);
+    red[i].position.set(form.red[i].x, 0, form.red[i].z);
+    red[i].userData.vel.set(0,0,0);
+  }
+}
+function kickoff(team='blue'){
+  inKickoff = true;
+  kickoffTeam = team;
+  placeFormation();
+  ball.position.set(0,0.5,0);
+  ballVel.set(0,0,0);
+  controlled = 3; // start with forward
+  showMsg(team==='blue' ? 'Kickoff — BLUE!' : 'Kickoff — RED!');
+  setTimeout(()=>{ inKickoff=false; }, 1400);
+}
+kickoff('blue');
+
+/* =================== PLAYER CONTROL & CAMERA =================== */
+function moveControlled(dt){
+  const p = blue[controlled];
+  const speed = (keys.shift? 12 : 8) * dt;
+  const acc = new THREE.Vector3(
+    (keys.right?1:0) - (keys.left?1:0),
+    0,
+    (keys.down?1:0) - (keys.up?1:0)
+  );
+  if(acc.lengthSq()>0) acc.normalize().multiplyScalar(speed);
+  // damping + acceleration
+  p.userData.vel.multiplyScalar(0.85).add(acc);
+  p.position.add(p.userData.vel);
+
+  // keep on field
+  p.position.x = Math.max(-FIELD_W/2+2, Math.min(FIELD_W/2-2, p.position.x));
+  p.position.z = Math.max(-FIELD_H/2+2, Math.min(FIELD_H/2-2, p.position.z));
+
+  // face move direction slightly
+  if(p.userData.vel.lengthSq()>0.02){
+    const ang = Math.atan2(p.userData.vel.x, p.userData.vel.z);
+    p.rotation.y = ang;
+  }
+}
+
+function followCam(dt){
+  const target = blue[controlled].position.clone().add(new THREE.Vector3(0,10,16));
+  camera.position.lerp(target, 0.08);
+  const look = blue[controlled].position.clone().add(new THREE.Vector3(0,1,0));
+  camera.lookAt(look);
+}
+
+function selectNearestToBall(){
+  let best = controlled, bestDist = Infinity;
+  for(let i=0;i<TEAM_SIZE;i++){
+    const d = blue[i].position.distanceTo(ball.position);
+    if(d < bestDist){ bestDist=d; best=i; }
+  }
+  controlled = best;
+  showMsg('Player Switch', 600);
+}
+
+/* =================== KICKING =================== */
+function tryShoot(){
+  if(inKickoff) return;
+  const p = blue[controlled];
+  const d = p.position.distanceTo(ball.position);
+  if(d < 2.0){
+    // direction toward opponent goal (top, z negative) or toward aim (move direction)
+    const dir = new THREE.Vector3(0,0,-1);
+    // bias forward with some of player's facing
+    dir.applyAxisAngle(new THREE.Vector3(0,1,0), p.rotation.y*0.4);
+    dir.normalize();
+    const power = 16 + Math.random()*6;
+    ballVel.copy(dir.multiplyScalar(power));
+    showMsg('SHOOT!', 500);
+  }
+}
+function tryPass(){
+  if(inKickoff) return;
+  const passer = blue[controlled];
+  // find nearest teammate (not self)
+  let idx = -1, best=Infinity;
+  for(let i=0;i<TEAM_SIZE;i++){
+    if(i===controlled) continue;
+    const d = passer.position.distanceTo(blue[i].position);
+    if(d<best){best=d; idx=i;}
+  }
+  if(idx<0) return;
+  const mate = blue[idx];
+  const dBall = passer.position.distanceTo(ball.position);
+  if(dBall < 2.0){
+    const dir = mate.position.clone().sub(passer.position).normalize();
+    const lead = mate.userData.vel.clone().multiplyScalar(0.6);
+    const power = Math.min(14, 6 + best*0.12);
+    ballVel.copy(dir.multiplyScalar(power)).add(lead);
+    showMsg('Pass', 400);
+  }
+}
+
+/* =================== SIMPLE PHYSICS =================== */
+function updateBall(dt){
+  // integrate
+  ball.position.addScaledVector(ballVel, dt);
+  // grass friction
+  ballVel.multiplyScalar(0.992);
+  // stop tiny motion
+  if(ballVel.length()<0.02) ballVel.set(0,0,0);
+
+  // boundaries (keep inside touchlines)
+  if(ball.position.x < -FIELD_W/2+0.8){ ball.position.x = -FIELD_W/2+0.8; ballVel.x *= -0.4; }
+  if(ball.position.x >  FIELD_W/2-0.8){ ball.position.x =  FIELD_W/2-0.8; ballVel.x *= -0.4; }
+  if(ball.position.z < -FIELD_H/2+0.8){ ball.position.z = -FIELD_H/2+0.8; ballVel.z *= -0.4; }
+  if(ball.position.z >  FIELD_H/2-0.8){ ball.position.z =  FIELD_H/2-0.8; ballVel.z *= -0.4; }
+
+  // collisions with players (simple push)
+  function collideTeam(team){
+    for(const p of team){
+      const diff = ball.position.clone().sub(p.position);
+      const dist = diff.length();
+      if(dist < 1.1){
+        diff.normalize();
+        // push ball away and add some of player's velocity
+        ball.position.addScaledVector(diff, (1.1 - dist)+0.01);
+        ballVel.addScaledVector(diff, 8*dt).addScaledVector(p.userData.vel, 0.2);
+      }
+    }
+  }
+  collideTeam(blue); collideTeam(red);
+}
+
+/* =================== AI =================== */
+function aiTeam(team, opponent, side, dt){
+  // side: 'blue' defends bottom (z positive), attacks -z; 'red' opposite
+  const attackDir = (side==='blue') ? -1 : 1;
+
+  // find who is closest to ball
+  let closestIdx = 0, best=Infinity;
+  for(let i=0;i<TEAM_SIZE;i++){
+    const d = team[i].position.distanceTo(ball.position);
+    if(d<best){best=d; closestIdx=i;}
+  }
+
+  for(let i=0;i<TEAM_SIZE;i++){
+    const p = team[i], role = p.userData.role;
+    const ai = p.userData.ai;
+
+    // base target: role spot with slight random jitter (keeps shape)
+    let target = new THREE.Vector3(
+      (side==='blue'? form.blue[i].x : form.red[i].x),
+      0,
+      (side==='blue'? form.blue[i].z : form.red[i].z)
+    );
+
+    // GK: guard goal, move laterally with ball x, charge if ball near box
+    if(role==='gk'){
+      target.x = THREE.MathUtils.clamp(ball.position.x * 0.7, -8, 8);
+      target.z = (side==='blue') ? FIELD_H/2 - 6 : -FIELD_H/2 + 6;
+      const distB = p.position.distanceTo(ball.position);
+      if(distB < 7){ target.lerp(ball.position.clone().add(new THREE.Vector3(0,0,attackDir*1.5)), 0.6); }
+    }
+    // Closest player to ball tries to challenge/possess
+    else if(i===closestIdx){
+      // if we "own" the ball (very close), dribble toward attack
+      const dBall = p.position.distanceTo(ball.position);
+      if(dBall < 1.2){
+        // small touch to keep ball near feet
+        const toGoal = new THREE.Vector3(0,0,attackDir*-1); // toward opponent goal
+        ballVel.addScaledVector(toGoal, 10*dt);
+        // chance to shoot if near box
+        const distGoalZ = (side==='blue') ? (ball.position.z + FIELD_H/2) : (FIELD_H/2 - ball.position.z);
+        if(distGoalZ < 18 && Math.random()<0.02){
+          const dirShoot = new THREE.Vector3(0,0,-attackDir).add(new THREE.Vector3((Math.random()-0.5)*0.3,0,0)).normalize();
+          ballVel.copy(dirShoot.multiplyScalar(16+Math.random()*5));
+        }
+      }
+      // chase ball
+      target.copy(ball.position);
+    }
+    // Support players: get open lanes in front of ball
+    else{
+      const offsetX = (i%2===0 ? -8 : 8) * (side==='blue'?1:1);
+      const offsetZ = attackDir * (-10 - 6*(i%2));
+      target.copy(ball.position).add(new THREE.Vector3(offsetX,0,offsetZ));
+      // keep inside half to avoid over-pushing
+      if(side==='blue') target.z = Math.max(-FIELD_H/2+6, Math.min(FIELD_H/2-4, target.z));
+      else              target.z = Math.max(-FIELD_H/2+4, Math.min(FIELD_H/2-6, target.z));
+      target.x = THREE.MathUtils.clamp(target.x, -FIELD_W/2+6, FIELD_W/2-6);
+    }
+
+    // move toward target
+    const dir = target.clone().sub(p.position); dir.y=0;
+    const dist = dir.length();
+    if(dist>0.1) dir.normalize();
+    const maxSpd = (role==='gk'? 7 : 8);
+    p.userData.vel.multiplyScalar(0.86).addScaledVector(dir, Math.min(maxSpd, 6+dist*0.05) * dt);
+    p.position.add(p.userData.vel);
+
+    // keep field bounds
+    p.position.x = THREE.MathUtils.clamp(p.position.x, -FIELD_W/2+1.5, FIELD_W/2-1.5);
+    p.position.z = THREE.MathUtils.clamp(p.position.z, -FIELD_H/2+1.5, FIELD_H/2-1.5);
+
+    // face movement
+    if(p.userData.vel.lengthSq()>0.01){
+      p.rotation.y = Math.atan2(p.userData.vel.x, p.userData.vel.z);
+    }
+
+    // AI passing/shooting when close to ball (simple)
+    const nearBall = p.position.distanceTo(ball.position) < 1.25;
+    if(nearBall && Math.random()<0.02){
+      // pass to teammate ahead
+      let bestMate = null, bestScore = -1;
+      for(const q of team){
+        if(q===p) continue;
+        const ahead = (attackDir===-1)? (q.position.z < p.position.z) : (q.position.z > p.position.z);
+        if(!ahead) continue;
+        let s = 30 - q.position.distanceTo(p.position);
+        if(s > bestScore){ bestScore=s; bestMate=q; }
+      }
+      if(bestMate){
+        const dirPass = bestMate.position.clone().add(bestMate.userData.vel.clone().multiplyScalar(0.6)).sub(p.position).normalize();
+        ballVel.copy(dirPass.multiplyScalar(10 + Math.random()*4));
+      }else{
+        // push forward
+        ballVel.add(new THREE.Vector3(0,0, -attackDir*8*dt));
+      }
+    }
+  }
+}
+
+/* =================== GOAL CHECK & RESTART =================== */
+function checkGoal(){
+  // inside posts x in [-3.5, 3.5], crossing z beyond goal line
+  if(Math.abs(ball.position.x) <= 3.5){
+    if(ball.position.z < -FIELD_H/2 - 0.2){ // crossed top
+      scoreBlue++; updateHUD();
+      showMsg('GOAL! BLUE!', 1200);
+      kickoff('red');
+    }
+    if(ball.position.z >  FIELD_H/2 + 0.2){ // crossed bottom
+      scoreRed++; updateHUD();
+      showMsg('GOAL! RED!', 1200);
+      kickoff('blue');
+    }
+  }
+}
+
+/* =================== MAIN LOOP =================== */
+function step(){
+  requestAnimationFrame(step);
+  const now = performance.now();
+  const dt = Math.min(40, now - lastTime) / 1000; // seconds
+  lastTime = now;
+
+  if(!inKickoff){
+    // human control
+    moveControlled( (keys.shift?1.1:1) * dt );
+    // AI (both teams)
+    aiTeam(red, blue, 'red', dt);
+    aiTeam(blue.filter((_,i)=>i!==controlled).concat([blue[controlled]]), red, 'blue', dt); // use team anyway
+    // ball physics
+    updateBall(dt);
+    // goal?
+    checkGoal();
+    // countdown
+    matchTime -= (dt*1000);
+    if(matchTime<=0){
+      matchTime=0; updateHUD();
+      inKickoff=true;
+      showMsg((scoreBlue>scoreRed?'BLUE WIN!':scoreBlue<scoreRed?'RED WIN!':'DRAW!')+'  (R to Replay)', 0);
+    }
+  }
+
+  // camera follow
+  followCam(dt);
+  updateHUD();
+  renderer.render(scene, camera);
+}
+updateHUD();
+step();
+
+/* =================== REPLAY KEY =================== */
+document.addEventListener('keydown', (e)=>{
+  if((e.code==='KeyR'||e.code==='Enter') && matchTime<=0){
+    scoreBlue=0; scoreRed=0; matchTime=180000; updateHUD();
+    kickoff( Math.random()<0.5 ? 'blue' : 'red' );
+    centerMsg.textContent='';
+  }
+});
+</script>
+</body>
+</html>
